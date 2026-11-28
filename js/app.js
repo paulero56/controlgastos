@@ -11,7 +11,7 @@ import { requestPersistence, isPersistent } from './db.js';
 import * as Cloud from './cloud.js';
 
 const { S } = St;
-export const APP_VERSION = '1.1.0';
+export const APP_VERSION = '1.2.0';
 
 const today0 = D.todayISO();
 const V = {

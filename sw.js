@@ -1,6 +1,6 @@
 // Service worker: guarda la app para que abra sin internet.
 // Sube VERSION cada vez que publiques cambios para que los iPhone descarguen la nueva versión.
-const VERSION = 'v1.1.0';
+const VERSION = 'v1.2.0';
 const CACHE = `control-gastos-${VERSION}`;
 const ASSETS = [
   './',
