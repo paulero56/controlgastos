@@ -6,11 +6,12 @@ import { evaluate, press, display as calcDisplay, hasOperator, trimNumber } from
 import { icon, ui, ICON_KEYS, COLORS } from './icons.js';
 import { donut, bars } from './charts.js';
 import { saveFile, toCSV, compressImage, reminderICS, openICS } from './files.js';
-import { $, $$, esc, openSheet, closeSheet, closeSheetOf, sheetEntryOf, confirmDialog, alertDialog, toast, keypadHTML, pinPadHTML } from './ui.js';
+import { $, $$, esc, openSheet, closeSheet, closeSheetOf, closeAllSheets, sheetEntryOf, confirmDialog, alertDialog, toast, keypadHTML, pinPadHTML } from './ui.js';
 import { requestPersistence, isPersistent } from './db.js';
+import * as Cloud from './cloud.js';
 
 const { S } = St;
-export const APP_VERSION = '1.0.0';
+export const APP_VERSION = '1.1.0';
 
 const today0 = D.todayISO();
 const V = {
@@ -108,12 +109,19 @@ function render() {
   else renderMore();
 }
 
+function syncChip() {
+  const s = St.syncInfo();
+  if (!s.uid || !s.live || s.online || Date.now() - liveSince < 4000) return '';
+  return `<span class="sync-chip" title="Los cambios se guardan en el teléfono y se suben al conectarte">${ui('cloud', 'ui sm')}Sin conexión${s.pending ? ` · ${s.pending}` : ''}</span>`;
+}
+
 function renderTopActions() {
   const el = $('#topbar-actions');
   const t = D.todayISO();
-  if (V.tab === 'home' && (V.day !== t || V.month !== D.startOfMonth(t))) el.innerHTML = '<button type="button" class="top-btn" data-act="go-today">Hoy</button>';
-  else if (V.tab === 'reports') el.innerHTML = `<button type="button" class="top-btn" data-act="export-period" aria-label="Exportar periodo a CSV">${ui('share', 'ui')}<span>CSV</span></button>`;
-  else el.innerHTML = '';
+  let h = syncChip();
+  if (V.tab === 'home' && (V.day !== t || V.month !== D.startOfMonth(t))) h += '<button type="button" class="top-btn" data-act="go-today">Hoy</button>';
+  else if (V.tab === 'reports') h += `<button type="button" class="top-btn" data-act="export-period" aria-label="Exportar periodo a CSV">${ui('share', 'ui')}<span>CSV</span></button>`;
+  el.innerHTML = h;
 }
 
 /* ======================= Inicio ======================= */
@@ -222,7 +230,7 @@ function homeNotices() {
     </section>`;
   }
   const last = S.settings.lastBackup;
-  if (S.tx.length >= 15 && (!last || daysBetween(last.slice(0, 10), D.todayISO()) > 30)) {
+  if (!St.syncInfo().uid && S.tx.length >= 15 && (!last || daysBetween(last.slice(0, 10), D.todayISO()) > 30)) {
     h += `<div class="notice">
       <div>${ui('download', 'ui')}</div>
       <p><b>Haz un respaldo.</b> Tus datos viven solo en este teléfono. ${last ? 'Tu último respaldo fue hace más de un mes.' : 'Aún no tienes ninguno.'}</p>
@@ -1084,6 +1092,19 @@ async function onLockKey(k) {
 }
 
 async function forgotPin() {
+  if (St.syncInfo().uid && !Cloud.isReady()) {
+    await alertDialog('Necesitas internet', 'Conéctate y vuelve a intentarlo: cerrarás sesión y entrarás con tu correo y contraseña. Tus datos siguen en tu cuenta.');
+    return;
+  }
+  if (St.syncInfo().uid) {
+    const out = await confirmDialog({
+      title: '¿Olvidaste tu PIN?',
+      message: 'Cierra sesión y vuelve a entrar con tu correo y contraseña. Tus datos siguen guardados en tu cuenta.',
+      ok: 'Cerrar sesión'
+    });
+    if (out) await Cloud.signOut();
+    return;
+  }
   const ok = await confirmDialog({
     title: '¿Olvidaste tu PIN?',
     message: 'Por seguridad el PIN no se puede recuperar. Puedes borrar todos los datos de la app y empezar de nuevo; si tienes un respaldo, podrás restaurarlo después.',
@@ -1102,7 +1123,17 @@ function renderMore() {
   const s = S.settings;
   const row = (act, ico, label, value = '', opts = {}) => `<button type="button" class="row${opts.danger ? ' is-danger' : ''}" data-act="${act}">${ui(ico, 'ui row-ico')}<span class="row-lbl">${label}</span><span class="row-val">${value}</span>${opts.chev === false ? '' : ui('chevR', 'ui row-chev')}</button>`;
   const last = s.lastBackup ? D.dayLabel(s.lastBackup.slice(0, 10)).toLowerCase() : 'nunca';
+  const si = St.syncInfo();
+  const user = Cloud.isReady() ? Cloud.currentUser() : null;
+  const syncText = !si.live ? 'Conectando…' : !si.online ? (si.pending ? `${si.pending} por subir` : 'Sin conexión') : si.pending ? `Subiendo ${si.pending}…` : 'Al día';
+  const account = !Cloud.isConfigured() ? '' : `
+    <div class="group"><h3>Cuenta</h3><div class="card">
+      <div class="row">${ui('user', 'ui row-ico')}<span class="row-lbl">Correo</span><span class="row-val">${esc(user ? user.email : '—')}</span></div>
+      <div class="row">${ui('cloud', 'ui row-ico')}<span class="row-lbl">Nube</span><span class="row-val${si.live && si.online && !si.pending ? ' inc' : ''}">${esc(syncText)}</span></div>
+      ${row('sign-out', 'logout', 'Cerrar sesión', '', { danger: true, chev: false })}
+    </div></div>`;
   $('#screen-more').innerHTML = `
+    ${account}
     <div class="group"><h3>General</h3><div class="card">
       ${row('open-currency', 'coin', 'Moneda y formato', `${esc(s.currency)} · ${esc(money(1234.5))}`)}
       <div class="row">${ui('week', 'ui row-ico')}<span class="row-lbl">Inicio de semana</span>
@@ -1128,7 +1159,7 @@ function renderMore() {
       ${row('export-all', 'share', 'Exportar todo a CSV', `${S.tx.length} mov.`)}
       ${row('reset', 'trash', 'Borrar todos los datos', '', { danger: true })}
     </div>
-    <p class="muted pad">${persisted || isPersistent() ? 'Tus datos se guardan solo en este dispositivo, no en la nube.' : 'Este navegador no permite guardar datos: lo que registres se perderá al cerrar.'} Haz respaldos y guárdalos en Archivos o iCloud Drive.</p></div>
+    <p class="muted pad">${si.uid ? 'Tus datos se guardan en tu cuenta y se sincronizan entre tus dispositivos. También quedan en este teléfono para usarlos sin internet.' : (persisted || isPersistent() ? 'Tus datos se guardan solo en este dispositivo, no en la nube.' : 'Este navegador no permite guardar datos: lo que registres se perderá al cerrar.') + ' Haz respaldos y guárdalos en Archivos o iCloud Drive.'}</p></div>
 
     ${isIOS && !isStandalone() ? `<div class="notice notice-install"><div>${ui('share', 'ui')}</div><p><b>Instálala:</b> en Safari toca Compartir → <b>Agregar a inicio</b>.</p></div>` : ''}
     <p class="muted center foot">Control de Gastos · versión ${APP_VERSION}</p>`;
@@ -1182,7 +1213,7 @@ async function restoreFrom(file) {
   try { info = St.validateBackup(data); } catch (e) { alertDialog('Archivo no válido', e.message); return; }
   const ok = await confirmDialog({
     title: '¿Restaurar este respaldo?',
-    message: `Contiene ${info.tx} movimientos, ${info.cats} categorías, ${info.rems} recordatorios y ${info.photos} fotos. Reemplazará todo lo que hay ahora en la app.`,
+    message: `Contiene ${info.tx} movimientos, ${info.cats} categorías, ${info.rems} recordatorios y ${info.photos} fotos. Reemplazará todo lo que hay ahora en la app${St.syncInfo().uid ? ' y en tu cuenta' : ''}.`,
     ok: 'Restaurar', danger: true
   });
   if (!ok) return;
@@ -1206,7 +1237,9 @@ async function exportAll() {
 async function resetData() {
   const ok = await confirmDialog({
     title: '¿Borrar todos los datos?',
-    message: 'Se eliminarán movimientos, fotos, categorías, recordatorios y ajustes. No se puede deshacer. Si quieres conservarlos, crea un respaldo antes.',
+    message: St.syncInfo().uid
+      ? 'Se eliminarán movimientos, fotos, categorías y recordatorios de tu cuenta, en todos tus dispositivos. No se puede deshacer. Si quieres conservarlos, crea un respaldo antes.'
+      : 'Se eliminarán movimientos, fotos, categorías, recordatorios y ajustes. No se puede deshacer. Si quieres conservarlos, crea un respaldo antes.',
     ok: 'Borrar todo', danger: true, typeToConfirm: 'BORRAR'
   });
   if (!ok) return;
@@ -1318,7 +1351,8 @@ const ACT = {
   'open-pin': openPinSettings,
   backup,
   'export-all': exportAll,
-  reset: resetData
+  reset: resetData,
+  'sign-out': signOutFlow
 };
 
 function bindGlobal() {
@@ -1373,6 +1407,173 @@ function registerSW() {
   navigator.serviceWorker.addEventListener('controllerchange', () => { if (!reloaded) { reloaded = true; location.reload(); } });
 }
 
+/* ======================= Cuenta y nube ======================= */
+
+let liveSince = 0;
+let renderTimer = null;
+let autoTimer = null;
+let warnedRules = false;
+let startingFor = null;
+let authUnsub = null;
+
+function scheduleRender() {
+  clearTimeout(renderTimer);
+  renderTimer = setTimeout(render, 40);
+}
+
+function scheduleAuto() {
+  clearTimeout(autoTimer);
+  autoTimer = setTimeout(async () => {
+    const made = await St.processAutoReminders();
+    if (made) { render(); toast(`${made} movimiento(s) recurrente(s) registrados`); }
+  }, 300);
+}
+
+function onSyncEvent(what) {
+  if (what && what.error) {
+    const msg = String(what.error.code || what.error.message || '');
+    if (/permission/i.test(msg) && !warnedRules) {
+      warnedRules = true;
+      alertDialog('Firebase rechazó el acceso', 'Faltan las reglas de la base de datos (paso 4 del README). Tus cambios quedan guardados en este teléfono y se subirán cuando se corrija.');
+    }
+    return;
+  }
+  if (what === 'live') { liveSince = Date.now(); scheduleAuto(); setTimeout(scheduleRender, 4200); }
+  if (what === 'rems') scheduleAuto();
+  scheduleRender();
+}
+
+async function connectCloud() {
+  try {
+    await Cloud.init();
+  } catch (e) {
+    if (!St.syncInfo().uid) showAuth({ offline: true });
+    window.addEventListener('online', connectCloud, { once: true });
+    return;
+  }
+  if (!authUnsub) authUnsub = Cloud.onAuth(user => { if (user) onSignedIn(user); else onSignedOut(); });
+}
+
+async function confirmMerge(n) {
+  return !!(await confirmDialog({
+    title: 'Datos en este teléfono',
+    message: `Este teléfono tiene ${n} movimiento(s) que no están en tu cuenta. ¿Quieres agregarlos a tu cuenta?`,
+    ok: 'Agregar', cancel: 'Descartar'
+  }));
+}
+
+async function onSignedIn(user) {
+  hideAuth();
+  if (startingFor === user.uid) return;
+  startingFor = user.uid;
+  try {
+    await St.startCloud(user.uid, { confirmMerge });
+  } catch (e) {
+    startingFor = null;
+    if (e.message === 'offline') {
+      toast('Sin conexión. Tu cuenta se cargará al conectarte.', { ms: 5000 });
+      window.addEventListener('online', () => onSignedIn(user), { once: true });
+    } else alertDialog('No se pudo cargar tu cuenta', e.message);
+    return;
+  }
+  render();
+  if (!S.settings.onboarded) openOnboarding();
+}
+
+async function onSignedOut() {
+  startingFor = null;
+  if (St.syncInfo().uid) {
+    await St.signOutLocal();
+    closeAllSheetsSafe();
+    hideLock();
+    applyTheme();
+    V.month = D.startOfMonth(D.todayISO()); V.day = D.todayISO();
+    switchTab('home');
+  }
+  showAuth();
+}
+
+function closeAllSheetsSafe() { closeAllSheets(); $$('.dialog-wrap, .viewer').forEach(el => el.remove()); }
+
+async function signOutFlow() {
+  const pending = St.syncInfo().pending;
+  const ok = await confirmDialog({
+    title: '¿Cerrar sesión?',
+    message: pending
+      ? `Hay ${pending} cambio(s) que todavía no se suben a la nube y se perderán. Conéctate a internet antes de salir.`
+      : 'Tus datos siguen guardados en tu cuenta. Se quitarán de este teléfono hasta que vuelvas a entrar.',
+    ok: 'Cerrar sesión', danger: !!pending
+  });
+  if (ok) await Cloud.signOut();
+}
+
+const AUTH_TEXT = {
+  signin: { title: 'Entra a tu cuenta', sub: 'Tus gastos se guardan en la nube y los ves en todos tus dispositivos.', btn: 'Entrar', sw: '¿No tienes cuenta? Crea una' },
+  signup: { title: 'Crea tu cuenta', sub: 'Usa tu correo y una contraseña de al menos 6 caracteres.', btn: 'Crear cuenta', sw: '¿Ya tienes cuenta? Entra' },
+  reset: { title: 'Recupera tu contraseña', sub: 'Te enviaremos un correo con un enlace para crear una nueva.', btn: 'Enviar correo', sw: 'Volver' }
+};
+let authMode = 'signin';
+
+function setAuthMode(m) {
+  authMode = m;
+  const t = AUTH_TEXT[m];
+  $('#auth-title').textContent = t.title;
+  $('#auth-sub').textContent = t.sub;
+  $('#auth-submit').textContent = t.btn;
+  $('#auth-switch').textContent = t.sw;
+  $('#auth-pass-wrap').hidden = m === 'reset';
+  $('#auth-forgot').hidden = m !== 'signin';
+  $('#auth-pass').autocomplete = m === 'signup' ? 'new-password' : 'current-password';
+  $('#auth-msg').textContent = '';
+  $('#auth-msg').classList.remove('is-ok');
+}
+
+function showAuth({ offline = false } = {}) {
+  $('#auth').hidden = false;
+  document.body.classList.add('is-auth');
+  setAuthMode(authMode);
+  if (offline) $('#auth-msg').textContent = 'Necesitas internet para entrar la primera vez.';
+}
+
+function hideAuth() {
+  $('#auth').hidden = true;
+  document.body.classList.remove('is-auth');
+}
+
+function bindAuth() {
+  $('#auth-switch').addEventListener('click', () => setAuthMode(authMode === 'signin' ? 'signup' : 'signin'));
+  $('#auth-forgot').addEventListener('click', () => setAuthMode('reset'));
+  $('#auth-form').addEventListener('submit', async e => {
+    e.preventDefault();
+    const email = $('#auth-email').value.trim();
+    const pass = $('#auth-pass').value;
+    const msg = $('#auth-msg');
+    msg.classList.remove('is-ok');
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { msg.textContent = 'Escribe un correo válido.'; shake($('#auth-email')); return; }
+    if (authMode !== 'reset' && pass.length < 6) { msg.textContent = 'La contraseña debe tener al menos 6 caracteres.'; shake($('#auth-pass')); return; }
+    const btn = $('#auth-submit');
+    btn.disabled = true;
+    msg.textContent = '';
+    try {
+      if (!Cloud.isReady()) await Cloud.init();
+      if (!authUnsub) authUnsub = Cloud.onAuth(user => { if (user) onSignedIn(user); else onSignedOut(); });
+      if (authMode === 'signin') await Cloud.signIn(email, pass);
+      else if (authMode === 'signup') await Cloud.signUp(email, pass);
+      else {
+        await Cloud.resetPassword(email);
+        setAuthMode('signin');
+        msg.textContent = 'Listo. Revisa tu correo (y la carpeta de spam) para crear una contraseña nueva.';
+        msg.classList.add('is-ok');
+      }
+      $('#auth-pass').value = '';
+    } catch (err) {
+      msg.textContent = err && err.code ? Cloud.authErrorText(err) : 'Sin conexión. Revisa tu internet e inténtalo de nuevo.';
+    } finally {
+      btn.disabled = false;
+    }
+  });
+}
+
 /* ======================= Arranque ======================= */
 
 async function boot() {
@@ -1383,15 +1584,22 @@ async function boot() {
     return;
   }
   applyTheme();
-  if (S.settings.pin) showLock();
   bindGlobal();
-  const made = await St.processAutoReminders();
+  bindAuth();
+  St.onSync(onSyncEvent);
+  const cloud = Cloud.isConfigured();
+  if (S.settings.pin && (!cloud || St.syncInfo().uid)) showLock();
   switchTab('home');
   document.body.classList.add('is-ready');
-  if (!S.settings.onboarded) openOnboarding();
-  else if (made) toast(`${made} movimiento(s) recurrente(s) registrados`);
   registerSW();
   requestPersistence().then(p => { persisted = p; });
+  if (cloud) {
+    connectCloud();
+    return;
+  }
+  const made = await St.processAutoReminders();
+  if (made) { render(); toast(`${made} movimiento(s) recurrente(s) registrados`); }
+  if (!S.settings.onboarded) openOnboarding();
 }
 
 boot();

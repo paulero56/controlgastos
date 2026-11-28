@@ -71,6 +71,25 @@
     </div>
   </div>
 
+  <!-- Inicio de sesión (Firebase) -->
+  <div id="auth" class="auth" hidden>
+    <form class="auth-card" id="auth-form" novalidate>
+      <img src="icons/icon-192.png" alt="" width="68" height="68">
+      <h2 id="auth-title">Entra a tu cuenta</h2>
+      <p class="auth-sub" id="auth-sub">Tus gastos se guardan en la nube y los ves en todos tus dispositivos.</p>
+      <label class="auth-field"><span>Correo</span>
+        <input type="email" id="auth-email" autocomplete="username" inputmode="email" autocapitalize="none" spellcheck="false" required>
+      </label>
+      <label class="auth-field" id="auth-pass-wrap"><span>Contraseña</span>
+        <input type="password" id="auth-pass" autocomplete="current-password" minlength="6" required>
+      </label>
+      <p class="auth-msg" id="auth-msg" role="alert"></p>
+      <button type="submit" class="btn auth-btn" id="auth-submit">Entrar</button>
+      <button type="button" class="link-btn" id="auth-switch">¿No tienes cuenta? Crea una</button>
+      <button type="button" class="link-btn" id="auth-forgot">Olvidé mi contraseña</button>
+    </form>
+  </div>
+
   <noscript><p style="padding:24px">Esta app necesita JavaScript activado.</p></noscript>
   <script type="module" src="js/app.js"></script>
 </body>

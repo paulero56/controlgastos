@@ -1,5 +1,12 @@
-// Estado de la app, cálculos y persistencia.
+// Estado de la app, cálculos, copia local (IndexedDB) y sincronización con Firebase.
+//
+// Cómo se sincroniza:
+// - Todo cambio se guarda primero en el teléfono y se anota en una bandeja de salida (outbox).
+// - Con sesión iniciada, la bandeja se envía a Firebase; cada cambio sale de la bandeja cuando
+//   el servidor lo confirma. Si no hay internet o se cierra la app, se reenvía al volver.
+// - La app escucha gastos/<uid>/{tx,cats,rems,settings} en tiempo real y actualiza la copia local.
 import * as db from './db.js';
+import * as Cloud from './cloud.js';
 import { DEFAULT_CATEGORIES } from './icons.js';
 import { setFormat, defaultFormat, guessCurrency, round } from './currency.js';
 import { todayISO, occurrence, addDays, monthKey, startOfMonth, addMonths } from './dates.js';
@@ -8,6 +15,14 @@ import { blobToDataURL, dataURLToBlob } from './files.js';
 export const S = { tx: [], cats: [], rems: [], settings: null, catMap: new Map() };
 
 const FORMAT_KEYS = ['currency', 'symbol', 'symbolPos', 'space', 'decimalSep', 'groupSep', 'decimals'];
+// Ajustes que viajan con la cuenta. El PIN, el tema y los avisos son de cada teléfono.
+const SHARED_KEYS = [...FORMAT_KEYS, 'weekStart', 'initialBalance', 'onboarded'];
+const CLOUD_PATH = { tx: 'tx', cats: 'cats', rem: 'rems' };
+const KINDS = ['tx', 'cats', 'rems', 'settings'];
+
+const pick = (o, keys) => Object.fromEntries(keys.filter(k => o && o[k] !== undefined).map(k => [k, o[k]]));
+const clean = v => JSON.parse(JSON.stringify(v));
+const norm = s => String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().trim();
 
 function defaultSettings() {
   return {
@@ -17,11 +32,166 @@ function defaultSettings() {
   };
 }
 
+/* ======================= Sincronización ======================= */
+
+const sync = { uid: null, live: false, online: false, unsub: [], out: new Set(), listeners: new Set(), lastT: 0 };
+
+export function onSync(fn) { sync.listeners.add(fn); }
+function emit(what) { sync.listeners.forEach(fn => { try { fn(what); } catch (e) { console.error(e); } }); }
+export function syncInfo() { return { uid: sync.uid, live: sync.live, online: sync.online, pending: sync.out.size }; }
+
+function nextT() { sync.lastT = Math.max(Date.now() * 1000, sync.lastT + 1); return sync.lastT; }
+
+// Anota cambios en la bandeja de salida y, si hay sesión activa, los envía.
+async function queue(entries) {
+  if (!sync.uid || !entries.length) return;
+  const uid = sync.uid;
+  const ops = entries.map(([path, value]) => ({ id: `${uid}|${path}`, uid, path, value: value == null ? null : clean(value), t: nextT() }));
+  await db.putMany('outbox', ops);
+  ops.forEach(op => sync.out.add(op.id));
+  emit('pending');
+  if (sync.live) ops.forEach(send);
+}
+
+function send(op) {
+  Cloud.write(op.uid, op.path, op.value).then(async () => {
+    const cur = await db.get('outbox', op.id);
+    if (cur && cur.t === op.t) {
+      await db.del('outbox', op.id);
+      sync.out.delete(op.id);
+      emit('pending');
+    }
+  }).catch(err => emit({ error: err, path: op.path }));
+}
+
+async function flushOutbox() {
+  const ops = (await db.getAll('outbox')).filter(o => o.uid === sync.uid).sort((a, b) => a.t - b.t);
+  ops.forEach(send);
+}
+
+function listFrom(val) { return val && typeof val === 'object' ? Object.entries(val).map(([id, o]) => ({ ...o, id })) : []; }
+function normTx(t) {
+  return { ...t, amount: Number(t.amount) || 0, note: t.note || '', photos: Array.isArray(t.photos) ? t.photos.filter(Boolean) : Object.values(t.photos || {}) };
+}
+function normRem(r) { return { ...r, amount: Number(r.amount) || 0, k: r.k || 0, interval: r.interval || 1, note: r.note || '' }; }
+
+async function applyRemote(kind, val) {
+  if (kind === 'settings') {
+    if (val) {
+      S.settings = { ...S.settings, ...pick(val, SHARED_KEYS) };
+      await db.put('meta', S.settings);
+      applyFormat();
+    }
+  } else if (kind === 'tx') {
+    S.tx = listFrom(val).map(normTx); sortTx();
+    await db.replaceAll('tx', S.tx);
+  } else if (kind === 'cats') {
+    S.cats = listFrom(val); indexCats();
+    await db.replaceAll('cats', S.cats);
+  } else if (kind === 'rems') {
+    S.rems = listFrom(val).map(normRem);
+    await db.replaceAll('rem', S.rems);
+  }
+  emit(kind);
+}
+
+// Lo que hay en el teléfono, listo para subir.
+async function localEntries({ catRemap = null, onlyUsedCats = false } = {}) {
+  const entries = [];
+  const used = new Set([...S.tx.map(t => t.catId), ...S.rems.map(r => r.catId)]);
+  for (const c of S.cats) {
+    if (catRemap && catRemap.get(c.id) !== c.id) continue;
+    if (onlyUsedCats && !used.has(c.id)) continue;
+    entries.push([`cats/${c.id}`, c]);
+  }
+  const remap = id => (catRemap && catRemap.get(id)) || id;
+  S.tx.forEach(t => entries.push([`tx/${t.id}`, { ...t, catId: remap(t.catId) }]));
+  S.rems.forEach(r => entries.push([`rems/${r.id}`, { ...r, catId: remap(r.catId) }]));
+  for (const id of new Set(S.tx.flatMap(t => t.photos || []))) {
+    const rec = await db.get('photos', id);
+    if (rec && rec.blob) entries.push([`photos/${id}`, { data: await blobToDataURL(rec.blob), created: rec.created || Date.now() }]);
+  }
+  return entries;
+}
+
+/**
+ * Conecta la cuenta `uid`. confirmMerge(n) se llama si este teléfono tiene datos
+ * que no son de esa cuenta y la cuenta ya tiene datos en la nube.
+ * Lanza Error('offline') si es la primera vez de la cuenta aquí y no hay conexión.
+ */
+export async function startCloud(uid, { confirmMerge } = {}) {
+  stopCloud();
+  if (sync.uid && sync.uid !== uid) await resetLocal();
+  if (sync.uid !== uid) {
+    let cloud;
+    try {
+      const vals = await Promise.all(KINDS.map(k => Cloud.read(uid, k)));
+      cloud = Object.fromEntries(KINDS.map((k, i) => [k, vals[i]]));
+    } catch (e) {
+      throw Object.assign(new Error('offline'), { cause: e });
+    }
+    const cloudEmpty = !cloud.tx && !cloud.cats && !cloud.rems;
+    const hasLocal = S.tx.length > 0 || S.rems.length > 0;
+    let merged = false;
+    sync.uid = uid;
+    await db.put('meta', { id: 'sync', uid });
+    if (cloudEmpty) {
+      await queue([...(await localEntries()), ['settings', pick(S.settings, SHARED_KEYS)]]);
+    } else if (hasLocal && confirmMerge && await confirmMerge(S.tx.length)) {
+      const byKey = new Map(listFrom(cloud.cats).map(c => [`${c.type}|${norm(c.name)}`, c.id]));
+      const remap = new Map(S.cats.map(c => [c.id, byKey.get(`${c.type}|${norm(c.name)}`) || c.id]));
+      await queue(await localEntries({ catRemap: remap, onlyUsedCats: true }));
+      merged = true;
+    }
+    if (!cloudEmpty) {
+      if (!merged) for (const k of KINDS) await applyRemote(k, cloud[k]);
+      else await applyRemote('settings', cloud.settings);
+    }
+  }
+  sync.uid = uid;
+  sync.live = true;
+  await flushOutbox();
+  sync.unsub = KINDS.map(k => Cloud.watch(uid, k, v => applyRemote(k, v), err => emit({ error: err, path: k })));
+  sync.unsub.push(Cloud.watchConnection(on => { sync.online = on; emit('connection'); }));
+  emit('live');
+}
+
+export function stopCloud() {
+  sync.unsub.forEach(fn => { try { fn(); } catch (e) { /* ya cerrado */ } });
+  sync.unsub = [];
+  sync.live = false;
+  sync.online = false;
+}
+
+// Al cerrar sesión: se borra la copia local para que nadie más la vea en este teléfono.
+export async function signOutLocal() {
+  stopCloud();
+  await resetLocal();
+}
+
+async function resetLocal() {
+  const theme = S.settings ? S.settings.theme : 'auto';
+  await db.clearAll();
+  sync.uid = null; sync.out.clear();
+  S.tx = []; S.rems = []; S.cats = [];
+  S.settings = { ...defaultSettings(), theme };
+  await db.put('meta', S.settings);
+  await seedCategories();
+  indexCats(); applyFormat();
+  emit('reset');
+}
+
+/* ======================= Carga y ajustes ======================= */
+
 export async function load() {
-  const [tx, cats, rems, meta] = await Promise.all([db.getAll('tx'), db.getAll('cats'), db.getAll('rem'), db.get('meta', 'settings')]);
+  const [tx, cats, rems, meta, syncMeta, outbox] = await Promise.all([
+    db.getAll('tx'), db.getAll('cats'), db.getAll('rem'), db.get('meta', 'settings'), db.get('meta', 'sync'), db.getAll('outbox')
+  ]);
   S.settings = { ...defaultSettings(), ...(meta || {}) };
-  S.tx = tx || []; S.cats = cats || []; S.rems = rems || [];
-  if (!S.cats.length) await seedCategories();
+  S.tx = (tx || []).map(normTx); S.cats = cats || []; S.rems = (rems || []).map(normRem);
+  sync.uid = syncMeta ? syncMeta.uid : null;
+  sync.out = new Set((outbox || []).filter(o => o.uid === sync.uid).map(o => o.id));
+  if (!S.cats.length && !sync.uid) await seedCategories();
   indexCats(); sortTx(); applyFormat();
 }
 
@@ -35,15 +205,17 @@ export async function saveSettings(patch) {
   S.settings = { ...S.settings, ...patch };
   await db.put('meta', S.settings);
   applyFormat();
+  if (Object.keys(patch).some(k => SHARED_KEYS.includes(k))) await queue([['settings', pick(S.settings, SHARED_KEYS)]]);
 }
 
 async function seedCategories() {
   S.cats = DEFAULT_CATEGORIES.map(([type, name, icon, color], i) => ({ id: db.uid(), type, name, icon, color, order: i }));
   await db.putMany('cats', S.cats);
+  await queue(S.cats.map(c => [`cats/${c.id}`, c]));
 }
 
 function indexCats() {
-  S.cats.sort((a, b) => (a.order ?? 0) - (b.order ?? 0) || a.name.localeCompare(b.name, 'es'));
+  S.cats.sort((a, b) => (a.order ?? 0) - (b.order ?? 0) || String(a.name).localeCompare(String(b.name), 'es'));
   S.catMap = new Map(S.cats.map(c => [c.id, c]));
 }
 
@@ -51,17 +223,27 @@ function sortTx() {
   S.tx.sort((a, b) => b.date.localeCompare(a.date) || (b.created || 0) - (a.created || 0));
 }
 
+async function putRec(store, rec) {
+  await db.put(store, rec);
+  await queue([[`${CLOUD_PATH[store]}/${rec.id}`, rec]]);
+}
+async function delRec(store, id) {
+  await db.del(store, id);
+  await queue([[`${CLOUD_PATH[store]}/${id}`, null]]);
+}
+
 export const FALLBACK_CAT = { id: '', name: 'Sin categoría', icon: 'dots', color: '#78716c' };
 export function cat(id) { return S.catMap.get(id) || FALLBACK_CAT; }
 export function catsOf(type) { return S.cats.filter(c => c.type === type); }
 
-/* ---------- Movimientos ---------- */
+/* ======================= Movimientos ======================= */
 
 export async function saveTx(t) {
   const now = Date.now();
   const rec = { photos: [], note: '', ...t, amount: round(Math.abs(t.amount), 8), updated: now };
-  if (!rec.id) { rec.id = db.uid(); rec.created = now; }
-  await db.put('tx', rec);
+  if (!rec.id) rec.id = db.uid();
+  if (!rec.created) rec.created = now;
+  await putRec('tx', rec);
   const i = S.tx.findIndex(x => x.id === rec.id);
   if (i >= 0) S.tx[i] = rec; else S.tx.push(rec);
   sortTx();
@@ -71,19 +253,40 @@ export async function saveTx(t) {
 export async function deleteTx(id) {
   const t = S.tx.find(x => x.id === id);
   if (!t) return null;
-  await db.del('tx', id);
+  await delRec('tx', id);
   S.tx = S.tx.filter(x => x.id !== id);
   return t;
 }
 
-export async function purgePhotos(ids) { for (const id of ids || []) await db.del('photos', id); }
+export async function purgePhotos(ids) {
+  if (!ids || !ids.length) return;
+  for (const id of ids) await db.del('photos', id);
+  await queue(ids.map(id => [`photos/${id}`, null]));
+}
 
 export async function savePhoto(blob) {
   const rec = { id: db.uid(), blob, created: Date.now() };
   await db.put('photos', rec);
+  if (sync.uid) await queue([[`photos/${rec.id}`, { data: await blobToDataURL(blob), created: rec.created }]]);
   return rec.id;
 }
-export async function getPhoto(id) { const r = await db.get('photos', id); return r ? r.blob : null; }
+
+// Foto desde el teléfono; si no está (tomada en otro dispositivo), se baja de la nube.
+export async function getPhoto(id) {
+  const r = await db.get('photos', id);
+  if (r) return r.blob;
+  if (sync.uid && sync.live) {
+    try {
+      const v = await Cloud.read(sync.uid, `photos/${id}`);
+      if (v && typeof v.data === 'string' && v.data.startsWith('data:image/')) {
+        const blob = await dataURLToBlob(v.data);
+        await db.put('photos', { id, blob, created: v.created || Date.now() });
+        return blob;
+      }
+    } catch (e) { /* sin conexión */ }
+  }
+  return null;
+}
 
 export function txBetween(from, to) { return S.tx.filter(t => t.date >= from && t.date <= to); }
 
@@ -119,7 +322,6 @@ export function byCategory(from, to, type) {
   return [...map.values()].sort((a, b) => b.value - a.value);
 }
 
-// Serie temporal por día o por mes.
 export function series(from, to, unit) {
   const out = [];
   if (unit === 'day') {
@@ -144,12 +346,12 @@ export function series(from, to, unit) {
   return out;
 }
 
-/* ---------- Categorías ---------- */
+/* ======================= Categorías ======================= */
 
 export async function saveCat(c) {
   const rec = { ...c };
   if (!rec.id) { rec.id = db.uid(); rec.order = Math.max(0, ...S.cats.map(x => x.order || 0)) + 1; }
-  await db.put('cats', rec);
+  await putRec('cats', rec);
   const i = S.cats.findIndex(x => x.id === rec.id);
   if (i >= 0) S.cats[i] = rec; else S.cats.push(rec);
   indexCats();
@@ -160,7 +362,6 @@ export function catUsage(id) {
   return S.tx.filter(t => t.catId === id).length + S.rems.filter(r => r.catId === id).length;
 }
 
-// Elimina la categoría; sus movimientos pasan a moveTo.
 export async function deleteCat(id, moveTo) {
   const moved = S.tx.filter(t => t.catId === id).map(t => ({ ...t, catId: moveTo }));
   const remMoved = S.rems.filter(r => r.catId === id).map(r => ({ ...r, catId: moveTo }));
@@ -170,6 +371,7 @@ export async function deleteCat(id, moveTo) {
   remMoved.forEach(m => { const i = S.rems.findIndex(x => x.id === m.id); S.rems[i] = m; });
   await db.del('cats', id);
   S.cats = S.cats.filter(c => c.id !== id);
+  await queue([...moved.map(m => [`tx/${m.id}`, m]), ...remMoved.map(m => [`rems/${m.id}`, m]), [`cats/${id}`, null]]);
   indexCats();
 }
 
@@ -181,25 +383,32 @@ export async function moveCat(id, dir) {
   [list[i], list[j]] = [list[j], list[i]];
   list.forEach((x, k) => { x.order = k; });
   await db.putMany('cats', list);
+  await queue(list.map(x => [`cats/${x.id}`, x]));
   indexCats();
 }
 
-/* ---------- Recordatorios y pagos recurrentes ---------- */
+/* ======================= Recordatorios ======================= */
 
 export function nextDate(r) { return occurrence(r.start, r.freq, r.interval, r.k || 0); }
 
 export async function saveRem(r) {
   const rec = { active: true, auto: false, interval: 1, k: 0, note: '', ...r };
   if (!rec.id) rec.id = db.uid();
-  await db.put('rem', rec);
+  await putRec('rem', rec);
   const i = S.rems.findIndex(x => x.id === rec.id);
   if (i >= 0) S.rems[i] = rec; else S.rems.push(rec);
   return rec;
 }
 
-export async function deleteRem(id) { await db.del('rem', id); S.rems = S.rems.filter(r => r.id !== id); }
+export async function deleteRem(id) { await delRec('rem', id); S.rems = S.rems.filter(r => r.id !== id); }
 
-// Registra automáticamente los recurrentes vencidos marcados como "automático".
+// El id de cada ocurrencia es fijo (r_<recordatorio>_<n>): si dos teléfonos la registran, no se duplica.
+const occId = (r, k) => `r_${r.id}_${k}`;
+
+function occTx(r) {
+  return { id: occId(r, r.k || 0), type: r.type, amount: r.amount, catId: r.catId, date: nextDate(r), note: r.title + (r.note ? ' · ' + r.note : ''), remId: r.id };
+}
+
 export async function processAutoReminders() {
   const today = todayISO();
   let created = 0;
@@ -207,11 +416,10 @@ export async function processAutoReminders() {
     if (!r.active || !r.auto) continue;
     let guard = 0;
     while (nextDate(r) <= today && guard++ < 400) {
-      await saveTx({ type: r.type, amount: r.amount, catId: r.catId, date: nextDate(r), note: r.title + (r.note ? ' · ' + r.note : ''), remId: r.id });
+      if (!S.tx.some(t => t.id === occId(r, r.k || 0))) { await saveTx(occTx(r)); created++; }
       r.k = (r.k || 0) + 1;
-      created++;
     }
-    if (guard) await db.put('rem', r);
+    if (guard) await putRec('rem', r);
   }
   return created;
 }
@@ -240,15 +448,14 @@ export function upcomingReminders(days = 7) {
 }
 
 export async function registerOccurrence(r, register = true) {
-  const date = nextDate(r);
   let tx = null;
-  if (register) tx = await saveTx({ type: r.type, amount: r.amount, catId: r.catId, date, note: r.title + (r.note ? ' · ' + r.note : ''), remId: r.id });
+  if (register) tx = await saveTx(occTx(r));
   r.k = (r.k || 0) + 1;
-  await db.put('rem', r);
+  await putRec('rem', r);
   return tx;
 }
 
-/* ---------- Respaldo ---------- */
+/* ======================= Respaldo ======================= */
 
 export async function exportBackup(includePhotos) {
   const photos = [];
@@ -275,10 +482,13 @@ export function validateBackup(o) {
   return { tx: o.transactions.length, cats: o.categories.length, rems: (o.reminders || []).length, photos: (o.photos || []).length };
 }
 
+// Reemplaza todo (en el teléfono y, con sesión, en la nube) por el contenido del respaldo.
 export async function importBackup(o) {
   validateBackup(o);
-  const keep = { pin: S.settings.pin, lockAfter: S.settings.lockAfter };
+  const uid = sync.uid;
+  const keep = { pin: S.settings.pin, lockAfter: S.settings.lockAfter, theme: S.settings.theme };
   await db.clearAll();
+  if (uid) await db.put('meta', { id: 'sync', uid });
   const settings = { ...defaultSettings(), ...(o.settings || {}), ...keep, id: 'settings', onboarded: true };
   await db.put('meta', settings);
   await db.putMany('cats', o.categories);
@@ -290,18 +500,24 @@ export async function importBackup(o) {
     }
   }
   await load();
+  if (uid) await queue([['', null], ...(await localEntries()), ['settings', pick(S.settings, SHARED_KEYS)]]);
 }
 
+// Borra todo. Con sesión, también borra los datos de la cuenta en la nube.
 export async function resetAll() {
+  const uid = sync.uid;
+  const theme = S.settings.theme;
   await db.clearAll();
+  sync.out.clear();
   S.tx = []; S.rems = []; S.cats = [];
-  S.settings = defaultSettings();
+  S.settings = { ...defaultSettings(), theme };
   await db.put('meta', S.settings);
+  if (uid) { await db.put('meta', { id: 'sync', uid }); await queue([['', null]]); }
   await seedCategories();
   indexCats(); applyFormat();
 }
 
-/* ---------- Datos de ejemplo ---------- */
+/* ======================= Datos de ejemplo ======================= */
 
 export async function seedSample() {
   const byName = n => S.cats.find(c => c.name === n)?.id;

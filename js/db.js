@@ -1,9 +1,10 @@
 // Almacenamiento local con IndexedDB (con respaldo en memoria si no está disponible).
-// Stores: tx (movimientos), cats (categorías), rem (recordatorios), photos (Blobs), meta (ajustes).
+// Stores: tx (movimientos), cats (categorías), rem (recordatorios), photos (Blobs), meta (ajustes),
+// outbox (cambios pendientes de subir a la nube).
 
 const DB_NAME = 'control-gastos';
-const DB_VERSION = 1;
-const STORES = ['tx', 'cats', 'rem', 'photos', 'meta'];
+const DB_VERSION = 2;
+const STORES = ['tx', 'cats', 'rem', 'photos', 'meta', 'outbox'];
 
 let dbPromise = null;
 const memory = Object.fromEntries(STORES.map(s => [s, new Map()]));
@@ -66,6 +67,19 @@ export async function putMany(name, values) {
   await new Promise((res, rej) => {
     const t = db.transaction(name, 'readwrite');
     const s = t.objectStore(name);
+    values.forEach(v => s.put(v));
+    t.oncomplete = res; t.onerror = () => rej(t.error); t.onabort = () => rej(t.error);
+  });
+}
+
+// Reemplaza todo el contenido de un store (copia local de lo que hay en la nube).
+export async function replaceAll(name, values) {
+  const db = await open();
+  if (!db || useMemory) { memory[name].clear(); values.forEach(v => memory[name].set(v.id, v)); return; }
+  await new Promise((res, rej) => {
+    const t = db.transaction(name, 'readwrite');
+    const s = t.objectStore(name);
+    s.clear();
     values.forEach(v => s.put(v));
     t.oncomplete = res; t.onerror = () => rej(t.error); t.onabort = () => rej(t.error);
   });

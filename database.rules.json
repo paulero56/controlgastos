@@ -1,0 +1,19 @@
+{
+  "rules": {
+    "shoppingList": {
+      ".read": true,
+      ".write": true
+    },
+    "gastos": {
+      "$uid": {
+        ".read": "auth != null && auth.uid === $uid",
+        ".write": "auth != null && auth.uid === $uid",
+        "photos": {
+          "$photoId": {
+            ".validate": "!newData.exists() || (newData.child('data').isString() && newData.child('data').val().length < 3000000)"
+          }
+        }
+      }
+    }
+  }
+}
